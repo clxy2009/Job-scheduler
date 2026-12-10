@@ -195,6 +195,8 @@ Groups still populated at the deadline are logged and left in place.
 
 ## Worker
 
+The GoDoc in `worker/doc.go` defines the worker and job interfaces.
+
 At startup the job manager creates one worker for the host. The worker owns
 the in-memory job table. It starts jobs, looks them up by ID and coordinates
 shutdown. Each job provides its status, an independent output reader and a
@@ -246,7 +248,7 @@ This makes memory use proportional to the total output of all jobs.
 
 ## API
 
-The job manager exposes four gRPC operations.
+`api/v1/job.proto` defines the job manager's four gRPC operations.
 
 | RPC | Request | Successful response |
 | --- | --- | --- |
