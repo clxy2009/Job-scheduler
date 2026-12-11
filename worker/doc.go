@@ -1,7 +1,9 @@
 // Package worker runs Linux jobs and keeps their status and output in memory.
-// The planned constructor, New() (Worker, error), acquires the host lock and
-// cleans up leftover jobs before returning. The caller owns the worker and
-// calls Shutdown when it is done.
+// The planned constructor, New() (Worker, error), takes an exclusive advisory
+// lock on /run/jobmanager.lock before cleaning up /sys/fs/cgroup/jobmanager.
+// If another instance holds the lock, New immediately returns an error.
+// This keeps a second job manager from cleaning up the running instance's jobs.
+// Call Shutdown when done. The worker holds the lock through shutdown cleanup.
 package worker
 
 import (
@@ -17,9 +19,11 @@ var ErrBadCommand = errors.New("cannot execute command")
 // ErrShutdown means the worker has stopped accepting new jobs.
 var ErrShutdown = errors.New("worker is shutting down")
 
-// Worker owns the jobs started on one host. Its methods are safe for concurrent use.
+// Worker is implemented by this package and returned by New. Its methods are
+// safe for concurrent use.
 type Worker interface {
-	// Start runs command with args and returns the job ID after launch.
+	// Start runs command with args under the library's fixed CPU, memory and
+	// disk I/O limits. It returns the job ID after launch.
 	// Canceling ctx after launch leaves the job running.
 	Start(ctx context.Context, command string, args ...string) (string, error)
 
@@ -31,16 +35,21 @@ type Worker interface {
 	Shutdown(ctx context.Context) error
 }
 
-// Job is a handle to one launched job. Its methods are safe for concurrent use.
+// Job is the handle the worker supplies through Lookup. Its methods are safe
+// for concurrent use.
 type Job interface {
 	// Status returns a snapshot. The caller may modify its Args slice.
 	Status() Status
 
-	// Output opens an independent reader at byte zero of combined stdout and
-	// stderr. It follows new bytes until completion, then returns EOF after
-	// the last byte. Closing the reader or canceling ctx ends this reader's
-	// stream. The job and other readers continue.
-	Output(ctx context.Context) io.ReadCloser
+	// Output opens an independent reader at byte zero of the job's in-memory
+	// stdout and stderr buffer. After the job finishes, the reader delivers
+	// the remaining bytes, then returns EOF or the error that ended capture.
+	// Finished jobs can be replayed for the lifetime of the worker.
+	//
+	// Call Close when done reading. It is safe to call more than once or during
+	// Read. Close unblocks a waiting Read and stops delivery of buffered bytes
+	// to this reader. The job and other readers continue.
+	Output() io.ReadCloser
 
 	// Stop kills the job and its descendants and waits for the processes to
 	// exit and output to drain. Repeated calls on a finished job succeed.
@@ -48,7 +57,8 @@ type Job interface {
 	Stop(ctx context.Context) error
 }
 
-// Status describes the main process and the job's current state.
+// Status describes the main process and the job's current state. Ownership is
+// tracked by the job manager, which adds the owner to the gRPC StatusResponse.
 type Status struct {
 	ID       string
 	Command  string

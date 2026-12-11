@@ -1,4 +1,4 @@
-# Teleport Job Scheduler
+# Job Scheduler
 
 ## Summary
 
@@ -21,7 +21,8 @@ and limit how much CPU, memory and disk I/O it can use.
   reader must not delay the job or other readers.
 - Authenticate clients with mTLS. Users may access their own jobs, and an
   admin may access any job.
-- Enforce CPU, memory and disk I/O limits per job using cgroups.
+- The worker applies the same fixed CPU, memory and disk I/O limits to each
+  job in its own cgroup. The values are listed under Resource control.
 - Run on a single host. Keep job records and output in memory for the
   lifetime of the server process.
 
@@ -104,27 +105,28 @@ finishes or the reader disconnects.
 
 ## Architecture
 
-`jobctl` sends gRPC requests over mTLS to the job manager (`jobmanager`).
-The job manager authenticates users, checks ownership and calls the worker,
-a Go library in the same process. The worker runs and tracks jobs on Linux.
+`jobctl` is the CLI. It calls the `job.v1.JobManager` gRPC service over
+mTLS. The job manager (`jobmanager`) is the server process that implements
+this service. It checks the caller's identity and job ownership, then uses
+one `worker.Worker` instance from the in-process Go library to run and track jobs.
 
 ## End-to-end workflow
 
 ```mermaid
 sequenceDiagram
     participant C as jobctl
-    participant M as Job manager
-    participant W as Worker
+    participant M as jobmanager
+    participant W as worker library
     participant L as Linux
     C->>M: Start(command, args)
-    M->>W: Start job for authorized caller
+    M->>W: Start(command, args)
     W->>L: Start process in its cgroup
     W-->>M: Job ID
     M->>M: Record owner
     M-->>C: Job ID
     Note over C,M: Status, logs and stop require owner or admin access
-    C->>M: Request logs
-    M->>W: Open reader at byte zero
+    C->>M: StreamOutput(job ID)
+    M->>W: Look up job and call Job.Output()
     W-->>M: Output as it becomes available
     M-->>C: Stream bytes
     opt Client requests stop while the job runs
@@ -133,7 +135,7 @@ sequenceDiagram
         W->>L: Kill processes in cgroup
     end
     L-->>W: Processes exit and output pipe drains
-    W->>W: Record final status and close output
+    W->>W: Record final status and mark output complete
 ```
 
 ### Start
@@ -143,11 +145,12 @@ and creates one pipe for stdout and stderr. It executes the supplied command
 and arguments directly. A shell runs only if the caller explicitly requests
 one, as in the CLI example.
 
-Linux creates the process inside the cgroup using `clone3(CLONE_INTO_CGROUP)`
-through Go's `UseCgroupFD`. Moving a PID after launch leaves a window in
-which the process can fork an untracked child. The job starts as `nobody`
-in its own session, with no controlling terminal. If setup or execution
-fails, the worker cleans up and returns the error.
+The worker sets Go's `UseCgroupFD` and passes the target directory's file
+descriptor in `CgroupFD`. Linux creates the process inside that cgroup with
+`clone3(CLONE_INTO_CGROUP)`, before it can fork. Its children inherit cgroup
+membership. If the kernel cannot place the process there at launch, Start
+fails. The job starts as `nobody` in its own session, with no controlling
+terminal. If setup or execution fails, the worker cleans up and returns the error.
 
 ### Running and completion
 
@@ -179,40 +182,62 @@ deadline passes. The job stays Running until cleanup finishes.
 
 ### Shutdown and crash recovery
 
-On SIGINT or SIGTERM the server stops accepting work, terminates running
-jobs and gives active streams time to finish, all within one ten-second
+On SIGINT or SIGTERM the job manager stops accepting work, calls the worker's
+`Shutdown` and gives active streams time to finish, all within one ten-second
 deadline. A start racing with shutdown is either rejected or included in
 cleanup. Even if shutdown times out, the worker keeps the host lock until
 cleanup finishes or the server process exits.
 
-If the server crashes, job records and output are lost, but child processes
-can survive. Before accepting requests, the next server takes the exclusive
-lock on `/run/jobworker.lock`. A second live server fails startup so it
-cannot kill the first server's jobs. With the lock held, the worker kills
-leftover job cgroups under `/sys/fs/cgroup/jobworker`, waits for them to
-empty and removes them. This sweep has one shared ten-second deadline.
+If the job manager crashes, job records and output are lost, but child
+processes can survive. The prototype runs one job manager per host and uses
+`/sys/fs/cgroup/jobmanager` for all jobs. A second instance would see the
+first instance's live jobs as leftovers and kill them during startup.
+Before touching that subtree, the worker takes an
+exclusive, nonblocking file lock on `/run/jobmanager.lock` and holds it for
+its lifetime. If another instance holds the lock, startup fails. Independent
+job managers on one host could each use a separate subtree and lock.
+
+After taking the lock, the worker kills leftover job cgroups, waits for them
+to empty and removes them. This sweep has one shared ten-second deadline.
 Groups still populated at the deadline are logged and left in place.
 
 ## Worker
 
-The GoDoc in `worker/doc.go` defines the worker and job interfaces.
+The worker owns the host's in-memory job table. Each job protects its own
+status and output, so waiting for one job to exit leaves the others usable.
+The job manager keeps the ownership records and adds the owner when building
+the gRPC `StatusResponse` from `worker.Status`. Library callers can use the
+worker without a certificate.
 
-At startup the job manager creates one worker for the host. The worker owns
-the in-memory job table. It starts jobs, looks them up by ID and coordinates
-shutdown. Each job provides its status, an independent output reader and a
-way to stop its processes. The job manager keeps the ownership records,
-so callers can also use the worker directly without gRPC or certificates.
+### Go library API
 
-Each job protects its own status and output so an operation on one job can
-proceed while another job is waiting for a process to exit. Starting a job
-saves a copy of its arguments, and querying status returns a copy callers
-can safely modify.
+The library supplies the implementations of `worker.Worker` and `worker.Job`.
+The proposed constructor in the worker package is `func New() (Worker, error)`.
+The job manager calls it once at startup, uses that worker for all jobs,
+gets a `worker.Job` handle from `Lookup`, and calls `Shutdown` when it exits.
+The GoDoc is in `worker/doc.go`.
+
+| Worker method | Behavior |
+| --- | --- |
+| `Start(ctx context.Context, command string, args ...string) (string, error)` | Copies the arguments and returns an ID once the process starts. Canceling the call after launch leaves the job running. |
+| `Lookup(id string) (Job, bool)` | Returns a handle to a running or finished job. An unknown ID returns false. |
+| `Shutdown(ctx context.Context) error` | Rejects new jobs and stops existing ones. If the context expires, cleanup continues. |
+
+| Job method | Behavior |
+| --- | --- |
+| `Status() Status` | Returns the ID, command, arguments and state. A finished job also reports an exit code or signal. The caller may modify the returned arguments. |
+| `Output() io.ReadCloser` | Opens an independent reader at byte zero of combined stdout and stderr. It follows new output through completion. Call `Close` to stop this reader and unblock a pending `Read`. |
+| `Stop(ctx context.Context) error` | Stops the job and its descendants and waits for output to drain. Canceling the wait leaves termination in progress. Stopping a finished job succeeds. |
+
+`ErrBadCommand` means the command was empty or could not be executed.
+`ErrShutdown` means the worker has stopped accepting jobs.
 
 ## Resource control
 
 At startup the worker enables the CPU, memory and I/O controllers for the
-job subtree, checks for `cgroup.kill` and finds the disks to limit. The
-server runs outside that subtree. Each job gets its own child cgroup.
+job subtree and checks for `cgroup.kill`. The server runs outside that subtree.
+To keep the prototype simple, the worker library uses the built-in defaults
+below for every job. Each Start applies them to the new job's child cgroup.
 
 | File               | Value                          | Effect                                          |
 | ------------------ | ------------------------------ | ----------------------------------------------- |
@@ -232,23 +257,46 @@ sharing a file can be charged to one job.
 
 ## Output streaming
 
-One goroutine drains the job's pipe into an append-only byte buffer.
-Each reader has its own offset starting at zero. When a reader catches up,
-it waits for notification of new bytes or completion. The writer wakes all
-waiting readers after an append, and the worker wakes them on close. A
-reader checks for new bytes and registers to wait under the same lock so it
-cannot miss a write between those steps.
+At launch the worker starts one goroutine per job, inside the job manager
+process. It drains the combined stdout/stderr pipe even when nobody is
+reading. Each job keeps an append-only buffer in server memory until the
+server exits.
 
-The job manager sends chunks outside the buffer lock, keeping each encoded response
-below the default gRPC receive limit even when replaying a large backlog.
-A slow client stalls only its own RPC. A cancelled reader stops even if it has
-unread bytes. On normal completion, readers drain the remaining bytes and
-reach EOF. The buffer stays available for replay until the server exits.
-This makes memory use proportional to the total output of all jobs.
+```text
+loop:
+    n, err = pipe.read(scratch)
+    if n > 0: append a copy of scratch[:n] to this job's buffer and notify readers
+    if err != nil: close the read end, report EOF or failure to the worker, and return
+```
+
+Each reader tracks its own offset. Under the buffer lock it reads any
+available bytes. If it has caught up and the job is still open, it takes
+the job's notification channel, creating it if needed, then unlocks and
+waits. Other readers that catch up share that channel. The writer appends
+under the same lock. If a channel exists, it closes it to wake the waiters
+and clears the reference. Readers with a backlog keep reading at their own
+pace. On completion the worker publishes the final status and wakes any
+waiters. Readers drain the remaining bytes, then receive EOF on success or
+an error if capture failed.
+
+Each reader also waits on its own close signal. `Close` wakes a blocked
+`Read` and stops further reads even with a backlog. Before its first read,
+the job manager's `StreamOutput` handler registers a cancellation callback
+on the RPC context that closes its reader. It also closes the reader on
+return. It sends chunks outside the buffer lock and keeps each response
+below the default gRPC receive limit.
+
+Readers sleep while idle. A job can capture output without allocating a
+notification channel until a reader first needs to wait. With many readers
+waiting for frequent small writes, wakeups can dominate the work. For higher
+throughput, the writer could publish larger immutable chunks of bytes
+already available and notify once per chunk. Readers could then copy from a
+chunk without holding the lock. A short write would still be published
+without waiting for more bytes.
 
 ## API
 
-`api/v1/job.proto` defines the job manager's four gRPC operations.
+`api/v1/job.proto` defines the four RPCs of `job.v1.JobManager`.
 
 | RPC | Request | Successful response |
 | --- | --- | --- |
@@ -287,7 +335,7 @@ The job manager keeps two mappings in memory.
 
 | Mapping | Key | Value |
 | --- | --- | --- |
-| User roles | Name from the verified client certificate | `user` for `user 1` and `user 2`, or `admin` for the administrator |
+| User roles | `Subject.CommonName` from the verified client leaf certificate | `user` for `user 1` and `user 2`, or `admin` for the administrator |
 | Job owners | Job ID returned by the worker | Certificate name of the user who started the job |
 
 The role table is fixed at startup. When Start succeeds, the job manager
@@ -354,9 +402,9 @@ library tests and gRPC tests runnable without root.
 - **Job lifecycle.** Check a successful exit, a command that cannot start,
   an OOM kill, concurrent Stops and Start racing with shutdown. After a
   successful Stop, verify that even a grandchild that created its own session
-  has exited. Leave a running job behind after a server crash and verify that
-  restarting the server terminates it. While one worker holds the host lock,
-  verify that a second worker cannot start.
+  has exited. Leave a job running after a job manager crash and verify that
+  restarting the job manager terminates it. While the first instance is live,
+  verify that a second job manager fails to start and the original job keeps running.
   Run jobs A and B together and verify that B can emit a new line after Stop(A) returns.
 - **Resource control.** Verify the process enters the expected cgroup with
   CPU, memory and I/O limits. Failure to set any required disk limit must
@@ -365,8 +413,9 @@ library tests and gRPC tests runnable without root.
   Check that each job's `io.stat` records the writes and that its sustained
   write rate stays within the limit.
 - **Output.** Compare the bytes seen by concurrent, late and slow readers,
-  including binary output. Cancel a reader while it waits and while it has a
-  backlog. Verify that another reader can still read the complete output.
+  including binary output. Close one reader during a blocked read and another
+  with a backlog. Cancel a gRPC stream while its reader waits. Check that
+  each call returns promptly and a separate reader still sees every byte.
   Have a job write a binary marker directly to stdout without a newline.
   Keep the job running until a streaming client receives the marker.
 - **gRPC and CLI.** Use test certificates to check trusted, missing, expired
@@ -386,5 +435,5 @@ all job records and output are lost. For larger outputs, the worker could
 append to a file per job and let each reader track its own offset.
 
 The prototype runs on one host. Keeping the service available after a host
-failure would require multiple workers and shared, durable job records and
-output. Processes on the failed host would still be lost.
+failure would require job managers on multiple hosts and shared, durable
+job records and output. Processes on the failed host would still be lost.
