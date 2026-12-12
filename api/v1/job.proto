@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package job.v1;
+
+option go_package = "github.com/clxy2009/Job-scheduler/api/v1;jobv1";
+
+service JobManager {
+  rpc Start(StartRequest) returns (JobID);
+  rpc Status(JobID) returns (StatusResponse);
+  // Each call starts at byte zero and follows combined stdout and stderr.
+  rpc StreamOutput(JobID) returns (stream OutputChunk);
+  // Returns after the job and its descendants exit and output capture finishes.
+  rpc Stop(JobID) returns (StopResponse);
+}
+
+message StartRequest {
+  string command = 1;
+  repeated string args = 2;
+}
+
+message JobID {
+  string id = 1;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_RUNNING = 1;
+  JOB_STATE_EXITED = 2;
+  JOB_STATE_STOPPED = 3;
+}
+
+message StatusResponse {
+  string id = 1;
+  string owner = 2;
+  string command = 3;
+  repeated string args = 4;
+  JobState state = 5;
+
+  // Absent while running. A finished job reports how its main process exited.
+  oneof result {
+    int32 exit_code = 6;
+    int32 signal = 7;
+  }
+}
+
+message OutputChunk {
+  bytes data = 1;
+}
+
+message StopResponse {}
