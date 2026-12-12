@@ -1,9 +1,17 @@
 // Package worker runs Linux jobs and keeps their status and output in memory.
-// The planned constructor, New() (Worker, error), takes an exclusive advisory
-// lock on /run/jobmanager.lock before cleaning up /sys/fs/cgroup/jobmanager.
-// If another instance holds the lock, New immediately returns an error.
-// This keeps a second job manager from cleaning up the running instance's jobs.
-// Call Shutdown when done. The worker holds the lock through shutdown cleanup.
+// The job manager tracks job ownership. It identifies each caller by a
+// single URI SAN in the urn:jobmanager:user: namespace of the verified client
+// certificate. Library calls take no certificate or user ID.
+//
+// The package supplies the Linux implementations of Worker and Job.
+// The job manager calls the planned constructor once at startup.
+//
+//	func New() (Worker, error)
+//
+// New takes an exclusive lock on /run/jobmanager.lock before cleaning up
+// /sys/fs/cgroup/jobmanager. It returns an error immediately if the lock is
+// held. The worker opens the file with close-on-exec and leaves it out of
+// cmd.ExtraFiles, so a running job cannot keep the lock after a manager crash.
 package worker
 
 import (
@@ -19,19 +27,19 @@ var ErrBadCommand = errors.New("cannot execute command")
 // ErrShutdown means the worker has stopped accepting new jobs.
 var ErrShutdown = errors.New("worker is shutting down")
 
-// Worker is implemented by this package and returned by New. Its methods are
-// safe for concurrent use.
+// Worker runs and tracks jobs. Its methods are safe for concurrent use.
 type Worker interface {
-	// Start runs command with args under the library's fixed CPU, memory and
-	// disk I/O limits. It returns the job ID after launch.
-	// Canceling ctx after launch leaves the job running.
+	// Start runs command with args under the worker's fixed CPU, memory and disk
+	// I/O limits. It returns the job ID after launch. Canceling ctx after launch
+	// leaves the job running.
 	Start(ctx context.Context, command string, args ...string) (string, error)
 
-	// Lookup returns the job with the given ID. It returns false for an unknown ID.
+	// Lookup returns the job with the given ID, or false for an unknown ID.
 	Lookup(id string) (Job, bool)
 
 	// Shutdown rejects new jobs and stops existing ones. If ctx expires, the
-	// caller stops waiting and cleanup continues.
+	// caller stops waiting. Cleanup continues, and the worker holds the lock
+	// until cleanup finishes.
 	Shutdown(ctx context.Context) error
 }
 
@@ -45,6 +53,10 @@ type Job interface {
 	// stdout and stderr buffer. After the job finishes, the reader delivers
 	// the remaining bytes, then returns EOF or the error that ended capture.
 	// Finished jobs can be replayed for the lifetime of the worker.
+	//
+	// The worker uses io.Copy to drain its own pipe into the buffer. It can
+	// wait for the main process and stop surviving children while capture
+	// continues, including when a child still has stdout or stderr open.
 	//
 	// Call Close when done reading. It is safe to call more than once or during
 	// Read. Close unblocks a waiting Read and stops delivery of buffered bytes

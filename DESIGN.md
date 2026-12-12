@@ -197,6 +197,11 @@ exclusive, nonblocking file lock on `/run/jobmanager.lock` and holds it for
 its lifetime. If another instance holds the lock, startup fails. Independent
 job managers on one host could each use a separate subtree and lock.
 
+The worker opens the lock file with `os.OpenFile`, which sets `O_CLOEXEC`
+on Linux, and leaves it out of `cmd.ExtraFiles`. A child briefly inherits
+the descriptor at fork. The kernel closes its copy at exec, so a surviving
+job cannot keep the lock after the job manager crashes.
+
 After taking the lock, the worker kills leftover job cgroups, waits for them
 to empty and removes them. This sweep has one shared ten-second deadline.
 Groups still populated at the deadline are logged and left in place.
@@ -211,10 +216,12 @@ worker without a certificate.
 
 ### Go library API
 
-The library supplies the implementations of `worker.Worker` and `worker.Job`.
-The proposed constructor in the worker package is `func New() (Worker, error)`.
-The job manager calls it once at startup, uses that worker for all jobs,
-gets a `worker.Job` handle from `Lookup`, and calls `Shutdown` when it exits.
+The job manager uses two Go interfaces, `worker.Worker` and `worker.Job`.
+The worker package supplies the Linux implementations. Another implementation
+can satisfy either interface without changing how the job manager calls it.
+The constructor is `func New() (Worker, error)`. The job manager calls it
+once at startup, uses that worker for all jobs, gets a `Job` handle from
+`Lookup`, and calls `Shutdown` when it exits.
 The GoDoc is in `worker/doc.go`.
 
 | Worker method | Behavior |
@@ -257,17 +264,17 @@ sharing a file can be charged to one job.
 
 ## Output streaming
 
-At launch the worker starts one goroutine per job, inside the job manager
-process. It drains the combined stdout/stderr pipe even when nobody is
-reading. Each job keeps an append-only buffer in server memory until the
-server exits.
+The worker connects stdout and stderr to the write end of an `os.Pipe` and
+closes its own copy of that end after launch. Inside the job manager, one
+goroutine per job runs `io.Copy(jobOutput, readEnd)` even when nobody is
+reading logs. Each write appends a copy of the bytes to the job's in-memory
+buffer. When `io.Copy` returns, the goroutine closes the read end and reports
+completion or an error to the worker.
 
-```text
-loop:
-    n, err = pipe.read(scratch)
-    if n > 0: append a copy of scratch[:n] to this job's buffer and notify readers
-    if err != nil: close the read end, report EOF or failure to the worker, and return
-```
+Passing the pipe file to `os/exec` lets `cmd.Wait()` return when the main
+process exits, even if a child still has stdout open. The worker can then
+kill that child and finish draining the pipe. If the worker passed the buffer
+directly to `os/exec`, `Wait` could block until that child closed stdout.
 
 Each reader tracks its own offset. Under the buffer lock it reads any
 available bytes. If it has caught up and the job is still open, it takes
@@ -309,7 +316,7 @@ without waiting for more bytes.
 | ------------------ | -------------------------------------------------------------------- |
 | `InvalidArgument`  | Empty command or job ID; the command can't be executed (`ErrBadCommand`). |
 | `NotFound`         | No such job, or the caller may not access it.                         |
-| `PermissionDenied` | The client certificate is valid, but its user is missing from the role table. |
+| `PermissionDenied` | The verified client certificate has zero or multiple matching user URIs, or its user URI is unknown. |
 | `Unavailable`      | The server is shutting down (`ErrShutdown`).                          |
 | `DeadlineExceeded`, `Canceled` | The caller's deadline passed or it cancelled, e.g. Stop on a process in D state. |
 | `Internal`         | Anything else, e.g. a cgroup write failed. The details go to the server log, not to the client. |
@@ -324,10 +331,11 @@ requires a client certificate signed by its trusted client CA.
 
 Separate local CAs issue server and client certificates. The server
 certificate is valid for `localhost` and `127.0.0.1` and has the server-auth
-usage. Client certificates have the client-auth usage and carry the user's
-name in the subject CommonName. `make certs` writes certificates and
-owner-readable private keys into `certs/`. The CA keys exist only during
-generation. Local credentials stay out of version control.
+usage. Client certificates have the client-auth usage and carry the user ID
+in a URI subject alternative name (SAN), e.g. `urn:jobmanager:user:1`.
+`make certs` writes certificates and owner-readable private keys into
+`certs/`. The CA keys exist only during generation. Local credentials stay
+out of version control.
 
 ### Authorization
 
@@ -335,11 +343,13 @@ The job manager keeps two mappings in memory.
 
 | Mapping | Key | Value |
 | --- | --- | --- |
-| User roles | `Subject.CommonName` from the verified client leaf certificate | `user` for `user 1` and `user 2`, or `admin` for the administrator |
-| Job owners | Job ID returned by the worker | Certificate name of the user who started the job |
+| User roles | User URI from the verified client leaf certificate | Account name and role (`user` for `user 1` and `user 2`, `admin` for the administrator) |
+| Job owners | Job ID returned by the worker | User URI of the caller who started the job |
 
-The role table is fixed at startup. When Start succeeds, the job manager
-records the caller as the owner before returning the ID. The ownership entry
+The role table is fixed at startup. The job manager requires exactly one URI
+SAN in the `urn:jobmanager:user:` namespace and looks up that full URI.
+When Start succeeds, it records the caller's URI before returning the job ID.
+Status displays the owner's account name. The ownership entry
 lasts as long as the job record, including after the job finishes. Restarting
 the server clears both the job records and their ownership entries.
 
@@ -349,8 +359,7 @@ the server clears both the job records and their ownership entries.
 | Admin | Creates a job owned by the admin | Any job | Any job | Any job |
 
 The job manager checks the caller's role for every RPC, including streams.
-A verified certificate whose name is absent from the role table gets
-`PermissionDenied`. For Status, StreamOutput and Stop, the job manager also
+For Status, StreamOutput and Stop, the job manager also
 checks the requested ID before returning job details, opening an output
 reader or sending a stop request to the worker.
 
@@ -403,8 +412,9 @@ library tests and gRPC tests runnable without root.
   an OOM kill, concurrent Stops and Start racing with shutdown. After a
   successful Stop, verify that even a grandchild that created its own session
   has exited. Leave a job running after a job manager crash and verify that
-  restarting the job manager terminates it. While the first instance is live,
-  verify that a second job manager fails to start and the original job keeps running.
+  the new manager can acquire the lock and terminate the job. While the first
+  instance is live, verify that a second job manager fails to start and the
+  original job keeps running.
   Run jobs A and B together and verify that B can emit a new line after Stop(A) returns.
 - **Resource control.** Verify the process enters the expected cgroup with
   CPU, memory and I/O limits. Failure to set any required disk limit must
@@ -418,8 +428,12 @@ library tests and gRPC tests runnable without root.
   each call returns promptly and a separate reader still sees every byte.
   Have a job write a binary marker directly to stdout without a newline.
   Keep the job running until a streaming client receives the marker.
+  Let the main process exit while a child holds stdout open. Verify the child
+  is killed, the bytes it wrote reach the reader and the stream reaches EOF.
 - **gRPC and CLI.** Use test certificates to check trusted, missing, expired
-  and wrongly signed credentials. For a job owned by `user 1`, verify that
+  and wrongly signed credentials. Check that a trusted client certificate with
+  zero or two user URIs gets `PermissionDenied`, even if its Common Name
+  matches a known account. For a job owned by `user 1`, verify that
   `user 2` gets `NotFound` for status, output and stop, just as for a missing
   ID. Verify that the denied Stop leaves the job running and that the owner
   and admin can perform all three operations. Check status formatting. After
