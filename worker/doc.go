@@ -3,7 +3,10 @@
 // single URI SAN in the urn:jobmanager:user: namespace of the verified client
 // certificate. Library calls take no certificate or user ID.
 //
-// The package supplies the Linux implementations of Worker and Job.
+// The worker requires Go 1.26 or later. It runs as root on 64-bit Linux
+// 5.14 or later and uses cgroup.kill to stop jobs. It needs cgroup v2
+// mounted at /sys/fs/cgroup with the cpu, memory and io controllers available.
+//
 // The job manager calls the planned constructor once at startup.
 //
 //	func New() (Worker, error)
@@ -46,7 +49,8 @@ type Worker interface {
 // Job is the handle the worker supplies through Lookup. Its methods are safe
 // for concurrent use.
 type Job interface {
-	// Status returns a snapshot. The caller may modify its Args slice.
+	// Status returns a snapshot with its own copy of Args. Changes to the
+	// snapshot don't affect the job or subsequent calls to Status.
 	Status() Status
 
 	// Output opens an independent reader at byte zero of the job's in-memory

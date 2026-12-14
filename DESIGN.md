@@ -40,7 +40,10 @@ K7Q2ZJ4XN5WAR3TFB6MDVYH2LE
 ```
 
 The CLI sends the command and its arguments to the job manager. The worker
-starts the process inside a cgroup with CPU, memory and disk I/O limits.
+uses `crypto/rand` to generate 16 random bytes and encodes them in Base32
+without padding. The resulting 26 characters form the job ID.
+
+The worker starts the process inside a cgroup with CPU, memory and disk I/O limits.
 The job manager records `user 1` as the owner and returns the job ID. Closing
 the CLI leaves the job running. If the executable cannot start, the caller
 gets an error and no job is recorded. If the reply is lost after launch,
@@ -159,11 +162,12 @@ reading. Separately, the worker waits for the main process to exit. At
 that point it kills any descendants still in the cgroup. Otherwise a child
 could outlive the job and hold its output pipe open.
 
-The worker waits for both the pipe to drain and the cgroup to become empty
-before publishing the final status and closing the stream. A process can
-close its output and still be running. A reader that reaches the end of the
-stream can immediately query the final status. The worker then removes the
-empty cgroup.
+A process can close its output and still be running. Once the pipe drains,
+the worker tries to remove the job's cgroup. Linux only removes an empty
+cgroup, so the worker retries on `EBUSY`. If the directory still exists
+but removal fails for another reason, the worker checks `cgroup.events`
+for `populated 0`. Once the worker confirms that no live processes remain,
+it publishes the final status before readers see EOF.
 
 If a process outside the job holds the write end of the pipe, the cgroup
 can empty before the worker sees EOF. Status stays Running during that
@@ -232,7 +236,7 @@ The GoDoc is in `worker/doc.go`.
 
 | Job method | Behavior |
 | --- | --- |
-| `Status() Status` | Returns the ID, command, arguments and state. A finished job also reports an exit code or signal. The caller may modify the returned arguments. |
+| `Status() Status` | Returns a snapshot of the ID, command and state with a separate copy of the arguments. A finished job also reports an exit code or signal. |
 | `Output() io.ReadCloser` | Opens an independent reader at byte zero of combined stdout and stderr. It follows new output through completion. Call `Close` to stop this reader and unblock a pending `Read`. |
 | `Stop(ctx context.Context) error` | Stops the job and its descendants and waits for output to drain. Canceling the wait leaves termination in progress. Stopping a finished job succeeds. |
 
@@ -290,8 +294,9 @@ Each reader also waits on its own close signal. `Close` wakes a blocked
 `Read` and stops further reads even with a backlog. Before its first read,
 the job manager's `StreamOutput` handler registers a cancellation callback
 on the RPC context that closes its reader. It also closes the reader on
-return. It sends chunks outside the buffer lock and keeps each response
-below the default gRPC receive limit.
+return. The handler sends up to 32 KiB per message outside the buffer lock.
+It sends even a single byte as soon as it's available, without waiting for
+a full chunk or a newline.
 
 Readers sleep while idle. A job can capture output without allocating a
 notification channel until a reader first needs to wait. With many readers
